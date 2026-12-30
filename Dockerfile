@@ -15,4 +15,4 @@ RUN \
 
 COPY . . 
 
-CMD ["python", "node.py"]
+CMD ["python3", "node.py"]
