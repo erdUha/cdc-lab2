@@ -2,6 +2,7 @@ import json
 import os
 import threading
 import time
+import urllib.parse
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,6 +17,9 @@ messages = []
 seen_ids = set()
 delivered_counts = {}
 holdback = []
+
+kv_store = {}
+kv_counter = {}
 
 
 def can_deliver(msg):
@@ -41,9 +45,31 @@ def deliver(msg):
     delivered_counts[sender] = delivered_counts.get(sender, 0) + 1
 
 
-def send_to_peer(peer, msg):
-    url = f"http://{peer}/peer"
-    data = json.dumps(msg).encode()
+def vc_leq(x, y):
+    for node in x.keys() | y.keys():
+        if x.get(node, 0) > y.get(node, 0):
+            return False
+    return True
+
+
+def merge_version(key, incoming):
+    versions = kv_store.get(key, [])
+    inc_vc = incoming["vc"]
+
+    # skip if we already have this version or a newer one
+    for cur in versions:
+        if vc_leq(inc_vc, cur["vc"]):
+            return
+
+    # drop versions made obsolete by incoming, keep concurrent ones
+    kept = [cur for cur in versions if not vc_leq(cur["vc"], inc_vc)]
+    kept.append({"value": incoming["value"], "vc": dict(inc_vc)})
+    kv_store[key] = kept
+
+
+def send_to_peer(peer, path, payload):
+    url = f"http://{peer}{path}"
+    data = json.dumps(payload).encode()
     while True:
         try:
             req = urllib.request.Request(
@@ -79,6 +105,14 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/log":
             with lock:
                 return self.reply(200, {"messages": list(messages)})
+        if self.path.startswith("/kv/"):
+            key = urllib.parse.unquote(self.path[4:])
+            with lock:
+                versions = [
+                    {"value": v["value"], "vc": dict(v["vc"])}
+                    for v in kv_store.get(key, [])
+                ]
+            return self.reply(200, {"versions": versions})
         self.reply(404, {"error": "not implemented"})
 
     def do_POST(self):
@@ -109,7 +143,9 @@ class Handler(BaseHTTPRequestHandler):
                 delivered_counts[NODE_ID] = delivered_counts.get(NODE_ID, 0) + 1
 
             for peer in PEERS:
-                threading.Thread(target=send_to_peer, args=(peer, msg), daemon=True).start()
+                threading.Thread(
+                    target=send_to_peer, args=(peer, "/peer", msg), daemon=True
+                ).start()
 
             return self.reply(200, {"ok": True})
 
@@ -136,9 +172,39 @@ class Handler(BaseHTTPRequestHandler):
 
             return self.reply(200, {"ok": True})
 
+        if self.path == "/kv_peer":
+            data = self.body()
+            with lock:
+                merge_version(data["key"], data["version"])
+            return self.reply(200, {"ok": True})
+
         self.reply(404, {"error": "not implemented"})
 
     def do_PUT(self):
+        if self.path.startswith("/kv/"):
+            key = urllib.parse.unquote(self.path[4:])
+            payload = self.body()
+            context = payload.get("context") or {}
+
+            with lock:
+                new_vc = {k: v for k, v in context.items() if v > 0}
+                # never reuse a counter for the same key on this node
+                next_count = max(new_vc.get(NODE_ID, 0), kv_counter.get(key, 0)) + 1
+                kv_counter[key] = next_count
+                new_vc[NODE_ID] = next_count
+
+                ver = {"value": payload["value"], "vc": new_vc}
+                merge_version(key, ver)
+
+            for peer in PEERS:
+                threading.Thread(
+                    target=send_to_peer,
+                    args=(peer, "/kv_peer", {"key": key, "version": ver}),
+                    daemon=True,
+                ).start()
+
+            return self.reply(200, {"ok": True})
+
         self.reply(404, {"error": "not implemented"})
 
     def log_message(self, *args):
