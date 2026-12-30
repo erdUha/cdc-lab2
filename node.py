@@ -11,6 +11,7 @@ PEERS = [p for p in os.environ.get("PEERS", "").split(",") if p]
 
 lock = threading.Lock()
 lamport = 0
+vc = {NODE_ID: 0}
 messages = []
 seen_ids = set()
 
@@ -30,7 +31,7 @@ def send_to_peer(peer, msg):
                 if resp.status == 200:
                     return
         except Exception:
-            # peer might be unreachable during a network cut, keep retrying
+            # keep retrying if the network is cut
             time.sleep(0.2)
 
 
@@ -61,6 +62,8 @@ class Handler(BaseHTTPRequestHandler):
             payload = self.body()
             with lock:
                 lamport += 1
+                vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
+                msg_vc = dict(vc)
                 msg_id = str(uuid.uuid4())
                 seen_ids.add(msg_id)
                 msg = {
@@ -68,11 +71,13 @@ class Handler(BaseHTTPRequestHandler):
                     "text": payload["text"],
                     "from": NODE_ID,
                     "lamport": lamport,
+                    "vc": msg_vc,
                 }
                 messages.append({
                     "text": msg["text"],
                     "from": msg["from"],
                     "lamport": msg["lamport"],
+                    "vc": msg["vc"],
                 })
 
             for peer in PEERS:
@@ -83,15 +88,19 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/peer":
             msg = self.body()
             with lock:
-                # ignore duplicate deliveries from retries
                 if msg["id"] in seen_ids:
                     return self.reply(200, {"ok": True})
                 seen_ids.add(msg["id"])
                 lamport = max(lamport, msg["lamport"]) + 1
+                # merge incoming vector clock and bump our own counter
+                for node, count in msg.get("vc", {}).items():
+                    vc[node] = max(vc.get(node, 0), count)
+                vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
                 messages.append({
                     "text": msg["text"],
                     "from": msg["from"],
                     "lamport": msg["lamport"],
+                    "vc": msg["vc"],
                 })
             return self.reply(200, {"ok": True})
 
