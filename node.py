@@ -14,6 +14,31 @@ lamport = 0
 vc = {NODE_ID: 0}
 messages = []
 seen_ids = set()
+delivered_counts = {}
+holdback = []
+
+
+def can_deliver(msg):
+    for node, count in msg.get("seen", {}).items():
+        if delivered_counts.get(node, 0) < count:
+            return False
+    return True
+
+
+def deliver(msg):
+    global lamport
+    lamport = max(lamport, msg["lamport"]) + 1
+    for node, count in msg.get("vc", {}).items():
+        vc[node] = max(vc.get(node, 0), count)
+    vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
+    messages.append({
+        "text": msg["text"],
+        "from": msg["from"],
+        "lamport": msg["lamport"],
+        "vc": msg["vc"],
+    })
+    sender = msg["from"]
+    delivered_counts[sender] = delivered_counts.get(sender, 0) + 1
 
 
 def send_to_peer(peer, msg):
@@ -64,6 +89,7 @@ class Handler(BaseHTTPRequestHandler):
                 lamport += 1
                 vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
                 msg_vc = dict(vc)
+                msg_seen = dict(delivered_counts)
                 msg_id = str(uuid.uuid4())
                 seen_ids.add(msg_id)
                 msg = {
@@ -72,6 +98,7 @@ class Handler(BaseHTTPRequestHandler):
                     "from": NODE_ID,
                     "lamport": lamport,
                     "vc": msg_vc,
+                    "seen": msg_seen,
                 }
                 messages.append({
                     "text": msg["text"],
@@ -79,6 +106,7 @@ class Handler(BaseHTTPRequestHandler):
                     "lamport": msg["lamport"],
                     "vc": msg["vc"],
                 })
+                delivered_counts[NODE_ID] = delivered_counts.get(NODE_ID, 0) + 1
 
             for peer in PEERS:
                 threading.Thread(target=send_to_peer, args=(peer, msg), daemon=True).start()
@@ -91,17 +119,21 @@ class Handler(BaseHTTPRequestHandler):
                 if msg["id"] in seen_ids:
                     return self.reply(200, {"ok": True})
                 seen_ids.add(msg["id"])
-                lamport = max(lamport, msg["lamport"]) + 1
-                # merge incoming vector clock and bump our own counter
-                for node, count in msg.get("vc", {}).items():
-                    vc[node] = max(vc.get(node, 0), count)
-                vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
-                messages.append({
-                    "text": msg["text"],
-                    "from": msg["from"],
-                    "lamport": msg["lamport"],
-                    "vc": msg["vc"],
-                })
+                holdback.append(msg)
+
+                # hold messages until all causally earlier messages are in our log
+                progressed = True
+                while progressed:
+                    progressed = False
+                    remaining = []
+                    for pending in holdback:
+                        if can_deliver(pending):
+                            deliver(pending)
+                            progressed = True
+                        else:
+                            remaining.append(pending)
+                    holdback[:] = remaining
+
             return self.reply(200, {"ok": True})
 
         self.reply(404, {"error": "not implemented"})
