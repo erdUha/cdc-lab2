@@ -1,5 +1,6 @@
 import json
 import os
+import queue
 import threading
 import time
 import urllib.parse
@@ -9,6 +10,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 NODE_ID = os.environ["NODE_ID"]
 PEERS = [p for p in os.environ.get("PEERS", "").split(",") if p]
+PEER_ADDR = {p.split(":")[0]: p for p in PEERS}
+PEER_IDS = list(PEER_ADDR.keys())
 
 lock = threading.Lock()
 lamport = 0
@@ -20,6 +23,10 @@ holdback = []
 
 kv_store = {}
 kv_counter = {}
+
+balance = 1000
+snapshots = {}
+peer_queues = {p: queue.Queue() for p in PEER_IDS}
 
 
 def can_deliver(msg):
@@ -86,6 +93,19 @@ def send_to_peer(peer, path, payload):
             time.sleep(0.2)
 
 
+def fifo_worker(peer_id):
+    # Chandy-Lamport requires FIFO channels so markers never pass transfers
+    q = peer_queues[peer_id]
+    addr = PEER_ADDR[peer_id]
+    while True:
+        msg = q.get()
+        send_to_peer(addr, "/bank_peer", msg)
+
+
+for pid in PEER_IDS:
+    threading.Thread(target=fifo_worker, args=(pid,), daemon=True).start()
+
+
 class Handler(BaseHTTPRequestHandler):
     def reply(self, status, body):
         data = json.dumps(body).encode()
@@ -113,10 +133,25 @@ class Handler(BaseHTTPRequestHandler):
                     for v in kv_store.get(key, [])
                 ]
             return self.reply(200, {"versions": versions})
+        if self.path == "/balance":
+            with lock:
+                return self.reply(200, {"balance": balance})
+        if self.path.startswith("/snapshot/"):
+            sid = self.path[len("/snapshot/"):]
+            with lock:
+                snap = snapshots.get(sid)
+                if snap is None:
+                    return self.reply(404, {"error": "unknown snapshot"})
+                res = {
+                    "done": snap["done"],
+                    "balance": snap["balance"],
+                    "in_flight": {k: list(v) for k, v in snap["in_flight"].items()},
+                }
+            return self.reply(200, res)
         self.reply(404, {"error": "not implemented"})
 
     def do_POST(self):
-        global lamport
+        global lamport, balance
         if self.path == "/say":
             payload = self.body()
             with lock:
@@ -176,6 +211,80 @@ class Handler(BaseHTTPRequestHandler):
             data = self.body()
             with lock:
                 merge_version(data["key"], data["version"])
+            return self.reply(200, {"ok": True})
+
+        if self.path == "/transfer":
+            payload = self.body()
+            target = payload["to"]
+            amount = payload["amount"]
+            with lock:
+                balance -= amount
+                if target == NODE_ID:
+                    balance += amount
+                else:
+                    peer_queues[target].put({
+                        "type": "transfer",
+                        "id": str(uuid.uuid4()),
+                        "from": NODE_ID,
+                        "amount": amount,
+                    })
+            return self.reply(200, {"ok": True})
+
+        if self.path == "/snapshot":
+            sid = str(uuid.uuid4())
+            with lock:
+                snapshots[sid] = {
+                    "balance": balance,
+                    "in_flight": {p: [] for p in PEER_IDS},
+                    "closed": set(),
+                    "done": len(PEER_IDS) == 0,
+                }
+                for p in PEER_IDS:
+                    peer_queues[p].put({
+                        "type": "marker",
+                        "id": str(uuid.uuid4()),
+                        "sid": sid,
+                        "from": NODE_ID,
+                    })
+            return self.reply(200, {"id": sid})
+
+        if self.path == "/bank_peer":
+            msg = self.body()
+            with lock:
+                if msg["id"] in seen_ids:
+                    return self.reply(200, {"ok": True})
+                seen_ids.add(msg["id"])
+                sender = msg["from"]
+
+                if msg["type"] == "transfer":
+                    balance += msg["amount"]
+                    for snap in snapshots.values():
+                        if not snap["done"] and sender not in snap["closed"]:
+                            snap["in_flight"][sender].append(msg["amount"])
+
+                elif msg["type"] == "marker":
+                    sid = msg["sid"]
+                    if sid not in snapshots:
+                        snapshots[sid] = {
+                            "balance": balance,
+                            "in_flight": {p: [] for p in PEER_IDS},
+                            "closed": {sender},
+                            "done": len(PEER_IDS) == 1,
+                        }
+                        # forward marker along all outgoing channels
+                        for p in PEER_IDS:
+                            peer_queues[p].put({
+                                "type": "marker",
+                                "id": str(uuid.uuid4()),
+                                "sid": sid,
+                                "from": NODE_ID,
+                            })
+                    else:
+                        snap = snapshots[sid]
+                        snap["closed"].add(sender)
+                        if len(snap["closed"]) == len(PEER_IDS):
+                            snap["done"] = True
+
             return self.reply(200, {"ok": True})
 
         self.reply(404, {"error": "not implemented"})
